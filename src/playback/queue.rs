@@ -145,12 +145,18 @@ impl QueueState {
 
         if self.shuffle {
             if self.unplayed_pool.is_empty() {
-                if self.repeat == RepeatMode::All {
-                    self.history.clear();
-                    self.rebuild_unplayed_pool();
-                    return self.next_track(); // recurse (tail-recursive, won't blow stack)
+                if self.repeat != RepeatMode::All {
+                    return None;
                 }
-                return None;
+                // Cycle restart: refill with every track except the current one.
+                self.history.clear();
+                self.rebuild_unplayed_pool();
+                if self.unplayed_pool.is_empty() {
+                    // The queue holds no track other than the current one (e.g.
+                    // a single-song queue). Replay it instead of recursing,
+                    // which would otherwise loop until the stack overflows.
+                    return self.current.or_else(|| self.tracks.first().map(|_| 0));
+                }
             }
             // Pop from front of pre-shuffled pool
             let track_idx = self.unplayed_pool.remove(0);
@@ -376,5 +382,30 @@ mod tests {
         assert_eq!(indices[1], next); // current
         // Pool should follow in pre-shuffled order
         assert_eq!(indices.len(), 3);
+    }
+
+    #[test]
+    fn test_shuffle_repeat_all_single_track() {
+        let mut q = QueueState::new();
+        q.push(PathBuf::from("only.mp3"));
+        q.current = Some(0);
+        q.toggle_shuffle();
+        q.repeat = RepeatMode::All;
+
+        // Regression: the unplayed pool is empty (current is excluded), and
+        // the repeat-all branch used to recurse forever on a one-track queue.
+        assert_eq!(q.next_track(), Some(0));
+        // Repeated advances keep replaying the same track, never recursing.
+        assert_eq!(q.next_track(), Some(0));
+        assert_eq!(q.next_track(), Some(0));
+    }
+
+    #[test]
+    fn test_shuffle_repeat_all_empty_queue() {
+        let mut q = QueueState::new();
+        q.shuffle = true;
+        q.repeat = RepeatMode::All;
+        // Empty queue must terminate rather than recurse forever.
+        assert_eq!(q.next_track(), None);
     }
 }
