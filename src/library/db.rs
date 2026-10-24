@@ -161,17 +161,23 @@ pub fn get_metadata_cache(
     )?;
     let rows = stmt.query_map(params![CURRENT_METADATA_VERSION], |row| {
         let path = PathBuf::from(row.get::<_, String>(0)?);
-        let song = Song {
-            db_id: 0,
-            path: path.clone(),
-            title: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-            artist: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-            album: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-            duration_secs: row.get::<_, Option<i64>>(4)?.unwrap_or(0).max(0) as u64,
-        };
+        let title: Option<String> = row.get(1)?;
+        let artist: Option<String> = row.get(2)?;
+        let album: Option<String> = row.get(3)?;
+        let duration_secs = row.get::<_, Option<i64>>(4)?.unwrap_or(0).max(0) as u64;
         let file_size: i64 = row.get(5)?;
+
+        let has_complete_metadata = Song::metadata_is_complete(
+            &path,
+            title.as_deref().unwrap_or_default(),
+            artist.as_deref().unwrap_or_default(),
+            album.as_deref().unwrap_or_default(),
+            duration_secs,
+        );
+
         Ok((
-            song,
+            path,
+            has_complete_metadata,
             FileFingerprint {
                 file_size: file_size.max(0) as u64,
                 modified_unix_ms: row.get(6)?,
@@ -182,9 +188,9 @@ pub fn get_metadata_cache(
 
     let mut cache = std::collections::HashMap::new();
     for row in rows {
-        let (song, fingerprint) = row?;
-        if song.has_complete_metadata() {
-            cache.insert(song.path, fingerprint);
+        let (path, has_complete_metadata, fingerprint) = row?;
+        if has_complete_metadata {
+            cache.insert(path, fingerprint);
         }
     }
     Ok(cache)
@@ -219,6 +225,30 @@ pub fn get_song_id(conn: &Connection, path: &Path) -> SqlResult<Option<i64>> {
     match rows.next() {
         Some(Ok(id)) => Ok(Some(id)),
         Some(Err(e)) => Err(e),
+        None => Ok(None),
+    }
+}
+
+/// Look up a full song row by its file path.
+pub fn get_song_by_path(conn: &Connection, path: &Path) -> SqlResult<Option<Song>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, path, title, artist, album, duration_secs
+         FROM songs WHERE path = ?1",
+    )?;
+    let mut rows = stmt.query_map(params![path.to_string_lossy()], |row| {
+        Ok(Song {
+            db_id: row.get(0)?,
+            path: PathBuf::from(row.get::<_, String>(1)?),
+            title: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            artist: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            album: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            duration_secs: row.get::<_, Option<i64>>(5)?.unwrap_or(0).max(0) as u64,
+        })
+    })?;
+
+    match rows.next() {
+        Some(Ok(song)) => Ok(Some(song)),
+        Some(Err(err)) => Err(err),
         None => Ok(None),
     }
 }
@@ -309,10 +339,10 @@ pub fn remove_song_from_playlist(
     Ok(())
 }
 
-/// Load all songs in a playlist, in position order.
-pub fn get_playlist_songs(conn: &Connection, playlist_id: i64) -> SqlResult<Vec<Song>> {
+/// Load the file paths of all songs in a playlist, in position order.
+pub fn get_playlist_paths(conn: &Connection, playlist_id: i64) -> SqlResult<Vec<PathBuf>> {
     let mut stmt = conn.prepare(
-        "SELECT s.id, s.path, s.title, s.artist, s.album, s.duration_secs
+        "SELECT s.path
          FROM songs s
          JOIN playlist_songs ps ON s.id = ps.song_id
          WHERE ps.playlist_id = ?1
@@ -320,21 +350,32 @@ pub fn get_playlist_songs(conn: &Connection, playlist_id: i64) -> SqlResult<Vec<
     )?;
 
     let rows = stmt.query_map(params![playlist_id], |row| {
-        Ok(Song {
-            db_id: row.get(0)?,
-            path: PathBuf::from(row.get::<_, String>(1)?),
-            title: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-            artist: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-            album: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-            duration_secs: row.get::<_, Option<i64>>(5)?.unwrap_or(0).max(0) as u64,
-        })
+        row.get::<_, String>(0).map(PathBuf::from)
     })?;
 
-    let mut songs = Vec::new();
+    let mut paths = Vec::new();
     for row in rows {
-        songs.push(row?);
+        paths.push(row?);
     }
-    Ok(songs)
+    Ok(paths)
+}
+
+/// Return the ids of playlists that contain the song at `path`.
+pub fn get_playlists_for_path(conn: &Connection, path: &Path) -> SqlResult<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT ps.playlist_id
+         FROM playlist_songs ps
+         JOIN songs s ON s.id = ps.song_id
+         WHERE s.path = ?1",
+    )?;
+
+    let rows = stmt.query_map(params![path.to_string_lossy()], |row| row.get(0))?;
+
+    let mut playlist_ids = Vec::new();
+    for row in rows {
+        playlist_ids.push(row?);
+    }
+    Ok(playlist_ids)
 }
 
 // ---------------------------------------------------------------------------

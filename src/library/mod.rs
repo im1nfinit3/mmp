@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
 use self::song::Song;
@@ -52,7 +52,7 @@ pub mod song;
 /// A command sent to the Library actor thread.
 enum LibraryCommand {
     /// Add fully-populated songs (with metadata) to the library.
-    AddSongs { songs: Vec<Song> },
+    AddSongs { songs: Vec<Arc<Song>> },
     /// Get path fingerprints for songs whose cached metadata is current.
     GetMetadataCache {
         reply: mpsc::Sender<HashMap<PathBuf, db::FileFingerprint>>,
@@ -81,10 +81,15 @@ enum LibraryCommand {
     GetPlaylists {
         reply: mpsc::Sender<Vec<db::Playlist>>,
     },
-    /// Get songs in a playlist.
-    GetPlaylistSongs {
+    /// Get the paths of songs in a playlist, in position order.
+    GetPlaylistPaths {
         playlist_id: i64,
-        reply: mpsc::Sender<Vec<Song>>,
+        reply: mpsc::Sender<Vec<PathBuf>>,
+    },
+    /// Get the ids of playlists that contain the given song path.
+    GetPlaylistsForPath {
+        path: PathBuf,
+        reply: mpsc::Sender<Vec<i64>>,
     },
     /// Purge all songs from the library (both database and in-memory).
     PurgeAllSongs,
@@ -105,9 +110,9 @@ enum LibraryCommand {
 #[derive(Clone, Debug)]
 pub enum LibraryEvent {
     /// Songs loaded from the database cache on startup.
-    SongsLoaded { songs: Vec<Song> },
+    SongsLoaded { songs: Vec<Arc<Song>> },
     /// New songs were added (e.g. from a scan).
-    SongsAdded { songs: Vec<Song> },
+    SongsAdded { songs: Vec<Arc<Song>> },
     /// A directory scan has started.
     ScanStarted,
     /// A directory scan has completed.
@@ -138,7 +143,7 @@ struct LibraryHandleInner {
 
 impl LibraryHandle {
     /// Add songs to the library (fire-and-forget).
-    pub fn add_songs(&self, songs: Vec<Song>) {
+    pub fn add_songs(&self, songs: Vec<Arc<Song>>) {
         let _ = self.inner.tx.send(LibraryCommand::AddSongs { songs });
     }
 
@@ -204,13 +209,23 @@ impl LibraryHandle {
         rx.recv().unwrap_or_default()
     }
 
-    /// Get songs in a playlist, in position order.
-    pub fn get_playlist_songs(&self, playlist_id: i64) -> Vec<Song> {
+    /// Get the paths of songs in a playlist, in position order.
+    pub fn get_playlist_paths(&self, playlist_id: i64) -> Vec<PathBuf> {
         let (reply, rx) = mpsc::channel();
         let _ = self
             .inner
             .tx
-            .send(LibraryCommand::GetPlaylistSongs { playlist_id, reply });
+            .send(LibraryCommand::GetPlaylistPaths { playlist_id, reply });
+        rx.recv().unwrap_or_default()
+    }
+
+    /// Get the ids of playlists that contain the given song path.
+    pub fn get_playlists_for_path(&self, path: &Path) -> Vec<i64> {
+        let (reply, rx) = mpsc::channel();
+        let _ = self.inner.tx.send(LibraryCommand::GetPlaylistsForPath {
+            path: path.to_path_buf(),
+            reply,
+        });
         rx.recv().unwrap_or_default()
     }
 
@@ -280,16 +295,19 @@ pub fn spawn(event_tx: mpsc::Sender<LibraryEvent>) -> LibraryHandle {
         };
 
         // -- Load cached songs --
-        let mut songs: Vec<Song> = library_db
+        let songs: Vec<Arc<Song>> = library_db
             .as_ref()
             .and_then(|conn| db::get_all_songs(conn).ok())
-            .unwrap_or_default();
-
-        let mut by_path: HashMap<PathBuf, usize> = songs
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.path.clone(), i))
+            .unwrap_or_default()
+            .into_iter()
+            .map(Arc::new)
             .collect();
+
+        // The actor does not keep its own copy of the library. The songs are
+        // moved straight to the UI; the actor only reads/writes the database.
+        if !songs.is_empty() {
+            let _ = event_tx.send(LibraryEvent::SongsLoaded { songs });
+        }
 
         // -- Load cached playlists --
         let mut playlists: Vec<db::Playlist> = playlists_db
@@ -299,13 +317,6 @@ pub fn spawn(event_tx: mpsc::Sender<LibraryEvent>) -> LibraryHandle {
 
         if !playlists.is_empty() {
             let _ = event_tx.send(LibraryEvent::PlaylistsChanged);
-        }
-
-        // -- Notify UI of cached data --
-        if !songs.is_empty() {
-            let _ = event_tx.send(LibraryEvent::SongsLoaded {
-                songs: songs.clone(),
-            });
         }
 
         // -- Event loop --
@@ -320,12 +331,6 @@ pub fn spawn(event_tx: mpsc::Sender<LibraryEvent>) -> LibraryHandle {
                         {
                             metadata_save_error =
                                 Some(format!("Failed to save library metadata: {err}"));
-                        }
-                        if let Some(&idx) = by_path.get(&song.path) {
-                            songs[idx] = song.clone();
-                        } else {
-                            by_path.insert(song.path.clone(), songs.len());
-                            songs.push(song.clone());
                         }
                     }
                     if let Some(error) = metadata_save_error {
@@ -411,10 +416,14 @@ pub fn spawn(event_tx: mpsc::Sender<LibraryEvent>) -> LibraryHandle {
                     song_path,
                 } => {
                     if let Some(conn) = &playlists_db {
-                        // Look up the Song by path in our in-memory store
-                        if let Some(&idx) = by_path.get(&song_path)
-                            && let Err(err) =
-                                db::add_song_to_playlist(conn, playlist_id, &songs[idx])
+                        let song = library_db
+                            .as_ref()
+                            .and_then(|conn| db::get_song_by_path(conn, &song_path).ok())
+                            .flatten()
+                            .unwrap_or_else(|| Song::new(song_path.clone()));
+
+                        if let Err(err) =
+                            db::add_song_to_playlist(conn, playlist_id, &song)
                         {
                             let _ = event_tx.send(LibraryEvent::Error(format!(
                                 "Failed to add song to playlist: {err}"
@@ -452,10 +461,10 @@ pub fn spawn(event_tx: mpsc::Sender<LibraryEvent>) -> LibraryHandle {
                     let _ = reply.send(playlists.clone());
                 }
 
-                LibraryCommand::GetPlaylistSongs { playlist_id, reply } => {
+                LibraryCommand::GetPlaylistPaths { playlist_id, reply } => {
                     let result = match playlists_db.as_ref() {
-                        Some(conn) => match db::get_playlist_songs(conn, playlist_id) {
-                            Ok(songs) => songs,
+                        Some(conn) => match db::get_playlist_paths(conn, playlist_id) {
+                            Ok(paths) => paths,
                             Err(err) => {
                                 let _ = event_tx.send(LibraryEvent::Error(format!(
                                     "Failed to load playlist songs: {err}"
@@ -473,15 +482,26 @@ pub fn spawn(event_tx: mpsc::Sender<LibraryEvent>) -> LibraryHandle {
                     let _ = reply.send(result);
                 }
 
+                LibraryCommand::GetPlaylistsForPath { path, reply } => {
+                    let result = playlists_db
+                        .as_ref()
+                        .and_then(|conn| db::get_playlists_for_path(conn, &path).ok())
+                        .unwrap_or_default();
+                    let _ = reply.send(result);
+                }
+
                 LibraryCommand::ReAssociatePlaylistSongs { pairs } => {
                     let mut re_linked = 0usize;
                     for (playlist_id, path) in &pairs {
-                        if let Some(&idx) = by_path.get(path) {
-                            if let Some(conn) = &playlists_db {
-                                if db::add_song_to_playlist(conn, *playlist_id, &songs[idx]).is_ok()
-                                {
-                                    re_linked += 1;
-                                }
+                        if let Some(conn) = &playlists_db {
+                            let song = library_db
+                                .as_ref()
+                                .and_then(|conn| db::get_song_by_path(conn, path).ok())
+                                .flatten()
+                                .unwrap_or_else(|| Song::new(path.clone()));
+
+                            if db::add_song_to_playlist(conn, *playlist_id, &song).is_ok() {
+                                re_linked += 1;
                             }
                         }
                     }
@@ -501,8 +521,6 @@ pub fn spawn(event_tx: mpsc::Sender<LibraryEvent>) -> LibraryHandle {
                         let _ = conn.execute_batch("DELETE FROM playlist_songs");
                     }
                     // Clear in-memory state
-                    songs.clear();
-                    by_path.clear();
                     // Notify UI
                     let _ = event_tx.send(LibraryEvent::SongsLoaded {
                         songs: Vec::new(),

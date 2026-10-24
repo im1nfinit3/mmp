@@ -4,6 +4,7 @@
 //! Hand-written comments are preserved on round-trip (only known keys
 //! are overwritten; everything else in the file passes through).
 
+use std::borrow::Borrow;
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
@@ -99,33 +100,31 @@ impl SortMethod {
     }
 
     /// Sort a slice of songs in-place by this method.
-    pub fn sort_songs(&self, songs: &mut [Song]) {
+    ///
+    /// Generic over `Borrow<Song>` so callers can sort `Arc<Song>` lists
+    /// without cloning the underlying metadata.
+    pub fn sort_songs<T: Borrow<Song>>(&self, songs: &mut [T]) {
         match self {
-            Self::AlphabeticalArtist => {
-                songs.sort_by(|a, b| {
-                    a.artist
-                        .to_lowercase()
-                        .cmp(&b.artist.to_lowercase())
-                        .then_with(|| a.album.to_lowercase().cmp(&b.album.to_lowercase()))
-                        .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-                });
-            }
-            Self::AlphabeticalAlbum => {
-                songs.sort_by(|a, b| {
-                    a.album
-                        .to_lowercase()
-                        .cmp(&b.album.to_lowercase())
-                        .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-                });
-            }
-            Self::AlphabeticalTitle => {
-                songs.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
-            }
+            Self::AlphabeticalArtist => songs.sort_by_cached_key(|song| {
+                let song = song.borrow();
+                (
+                    song.artist.to_lowercase(),
+                    song.album.to_lowercase(),
+                    song.title.to_lowercase(),
+                )
+            }),
+            Self::AlphabeticalAlbum => songs.sort_by_cached_key(|song| {
+                let song = song.borrow();
+                (song.album.to_lowercase(), song.title.to_lowercase())
+            }),
+            Self::AlphabeticalTitle => songs.sort_by_cached_key(|song| {
+                song.borrow().title.to_lowercase()
+            }),
             Self::TimeAddedNewestFirst => {
-                songs.sort_by(|a, b| b.db_id.cmp(&a.db_id));
+                songs.sort_by(|a, b| b.borrow().db_id.cmp(&a.borrow().db_id));
             }
             Self::TimeAddedOldestFirst => {
-                songs.sort_by(|a, b| a.db_id.cmp(&b.db_id));
+                songs.sort_by(|a, b| a.borrow().db_id.cmp(&b.borrow().db_id));
             }
         }
     }

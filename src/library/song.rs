@@ -30,11 +30,22 @@ impl Song {
         }
     }
 
-    pub fn has_complete_metadata(&self) -> bool {
-        self.title != fallback_title_for_path(&self.path)
-            && self.artist != UNKNOWN_ARTIST
-            && self.album != UNKNOWN_ALBUM
-            && self.duration_secs > 0
+    /// Same completeness check as the old `Song::has_complete_metadata`,
+    /// but without requiring a fully-constructed [`Song`]. Useful when
+    /// validating database rows.
+    pub fn metadata_is_complete(
+        path: &Path,
+        title: &str,
+        artist: &str,
+        album: &str,
+        duration_secs: u64,
+    ) -> bool {
+        let fallback_title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Unknown");
+
+        title != fallback_title
+            && artist != UNKNOWN_ARTIST
+            && album != UNKNOWN_ALBUM
+            && duration_secs > 0
     }
 }
 

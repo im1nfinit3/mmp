@@ -5,6 +5,7 @@
 //! 2. Worker thread: metadata extraction -> `Song` batches sent to the library
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc;
 
 use crate::library::{LibraryEvent, LibraryHandle, db};
@@ -84,7 +85,7 @@ pub fn start_scan(
                     Ok(track_metadata) => {
                         let mut song = Song::new(path);
                         track_metadata.apply_to_song(&mut song);
-                        songs.push(song);
+                        songs.push(Arc::new(song));
                         total += 1;
 
                         if songs.len() >= SONG_BATCH_SIZE {

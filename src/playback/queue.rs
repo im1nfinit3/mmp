@@ -130,8 +130,13 @@ impl QueueState {
 
     /// Record that the current track has been played and advance the history.
     /// Should be called *before* `next_track()` when the user actively advances.
+    ///
+    /// A track is only recorded once: replaying an earlier track should not
+    /// create duplicate history entries.
     pub fn record_current_played(&mut self) {
-        if let Some(cur) = self.current {
+        if let Some(cur) = self.current
+            && !self.history.contains(&cur)
+        {
             self.history.push(cur);
         }
     }
@@ -301,6 +306,23 @@ mod tests {
         // current should move to next (index 1 now holds "c")
         assert_eq!(q.current, Some(1));
         assert_eq!(q.tracks[1], PathBuf::from("c.mp3"));
+    }
+
+    #[test]
+    fn test_shuffle_history_drops_duplicates() {
+        let mut q = QueueState::new();
+        q.push(PathBuf::from("a.mp3"));
+        q.push(PathBuf::from("b.mp3"));
+        q.current = Some(0);
+        q.toggle_shuffle();
+        q.repeat = RepeatMode::One;
+
+        // Repeating the same track should not keep growing the history.
+        q.record_current_played();
+        q.record_current_played();
+        q.record_current_played();
+
+        assert_eq!(q.history, vec![0]);
     }
 
     #[test]

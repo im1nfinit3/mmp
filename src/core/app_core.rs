@@ -1,5 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,7 @@ pub struct AppCore {
     playback: Playback,
     playback_rx: mpsc::Receiver<PlaybackEvent>,
     queue: QueueState,
-    all_songs: Vec<Song>,
+    all_songs: Vec<Arc<Song>>,
     state: AppState,
     song_filters: SongFilters,
     started_at: Instant,
@@ -32,9 +33,6 @@ pub struct AppCore {
     cached_artists: Vec<String>,
     /// Cached sorted list of unique albums (rebuilt when songs change).
     cached_albums: Vec<String>,
-    /// In-memory cache of playlist → song membership, rebuilt on PlaylistsChanged.
-    /// Maps playlist_id → set of song paths.
-    playlist_song_cache: HashMap<i64, HashSet<PathBuf>>,
     /// Captured playlist–song pairs to re-link after a rescan.
     pending_playlist_pairs: Option<Vec<(i64, PathBuf)>>,
     /// Tracks whether the Shift key is held (for alternate button behaviour).
@@ -92,7 +90,6 @@ impl AppCore {
             views_dirty: true,
             cached_artists: Vec::new(),
             cached_albums: Vec::new(),
-            playlist_song_cache: HashMap::new(),
             pending_playlist_pairs: None,
             shift_held: false,
         };
@@ -117,19 +114,11 @@ impl AppCore {
 
     /// Check which playlists contain the given song path.
     ///
-    /// Uses the in-memory `playlist_song_cache` instead of performing
-    /// a blocking channel round-trip per playlist.
-    pub fn song_playlist_memberships(&self, path: &std::path::Path) -> Vec<i64> {
-        self.state
-            .playlists
-            .iter()
-            .filter_map(|playlist| {
-                self.playlist_song_cache
-                    .get(&playlist.id)
-                    .is_some_and(|paths| paths.contains(path))
-                    .then_some(playlist.id)
-            })
-            .collect()
+    /// This is only needed when opening a context menu, so a single indexed
+    /// query is cheaper overall than keeping a duplicated path set for every
+    /// playlist in memory.
+    pub fn song_playlist_memberships(&self, path: &Path) -> Vec<i64> {
+        self.library_handle.get_playlists_for_path(path)
     }
 
     pub fn tick(&mut self) -> Vec<AppEffect> {
@@ -368,7 +357,7 @@ impl AppCore {
                 let paths: Vec<PathBuf> = self
                     .current_song_list()
                     .into_iter()
-                    .map(|s| s.path)
+                    .map(|song| song.path.clone())
                     .collect();
                 let count = paths.len();
                 for path in paths {
@@ -380,7 +369,7 @@ impl AppCore {
                 let paths: Vec<PathBuf> = self
                     .current_song_list()
                     .into_iter()
-                    .map(|s| s.path)
+                    .map(|song| song.path.clone())
                     .collect();
                 let count = paths.len();
                 for path in paths {
@@ -398,10 +387,10 @@ impl AppCore {
                 )]
             }
             AppIntent::QueuePlaylist(id) => {
-                let songs = self.library_handle.get_playlist_songs(id);
-                let count = songs.len();
-                for song in songs {
-                    self.queue.push(song.path);
+                let paths = self.library_handle.get_playlist_paths(id);
+                let count = paths.len();
+                for path in paths {
+                    self.queue.push(path);
                 }
                 self.views_dirty = true;
                 vec![AppEffect::ShowNotification(format!("Queued {count} songs from playlist"))]
@@ -416,8 +405,10 @@ impl AppCore {
                     .playlists
                     .iter()
                     .flat_map(|playlist| {
-                        let songs = self.library_handle.get_playlist_songs(playlist.id);
-                        songs.into_iter().map(move |s| (playlist.id, s.path))
+                        let paths = self.library_handle.get_playlist_paths(playlist.id);
+                        paths
+                            .into_iter()
+                            .map(move |path| (playlist.id, path))
                     })
                     .collect();
 
@@ -546,7 +537,6 @@ impl AppCore {
             }
             LibraryEvent::PlaylistsChanged => {
                 self.state.playlists = self.library_handle.get_playlists();
-                self.rebuild_playlist_song_cache();
                 self.views_dirty = true;
                 Vec::new()
             }
@@ -596,41 +586,25 @@ impl AppCore {
         self.cached_albums = album_set;
     }
 
-    /// Rebuild the in-memory playlist→song-path cache from the library.
-    fn rebuild_playlist_song_cache(&mut self) {
-        let mut cache: HashMap<i64, HashSet<PathBuf>> = HashMap::new();
-        for playlist in &self.state.playlists {
-            let songs = self.library_handle.get_playlist_songs(playlist.id);
-            let paths: HashSet<PathBuf> = songs.into_iter().map(|s| s.path).collect();
-            cache.insert(playlist.id, paths);
-        }
-        self.playlist_song_cache = cache;
-    }
-
     fn refresh_library_views(&mut self) {
         self.state.playlists = self.library_handle.get_playlists();
         self.views_dirty = true;
     }
 
     fn refresh_derived_views(&mut self) {
+        let albums_search = self.state.albums_search.to_lowercase();
+        let artists_search = self.state.artists_search.to_lowercase();
+
         self.state.albums = self
             .cached_albums
             .iter()
-            .filter(|album| {
-                album
-                    .to_lowercase()
-                    .contains(&self.state.albums_search.to_lowercase())
-            })
+            .filter(|album| album.to_lowercase().contains(&albums_search))
             .cloned()
             .collect();
         self.state.artists = self
             .cached_artists
             .iter()
-            .filter(|artist| {
-                artist
-                    .to_lowercase()
-                    .contains(&self.state.artists_search.to_lowercase())
-            })
+            .filter(|artist| artist.to_lowercase().contains(&artists_search))
             .cloned()
             .collect();
         self.state.songs = self.current_song_list();
@@ -640,27 +614,55 @@ impl AppCore {
     }
 
     fn current_song_list(&self) -> Vec<SongView> {
+        let current_path = self.current_track_path();
+        let search = self.song_filters.search.to_lowercase();
+
         match self.state.page {
             Page::Playlist(id) => {
-                let songs = self.library_handle.get_playlist_songs(id);
-                songs
+                // Playlists only persist paths; resolve them against the
+                // already-loaded library so we can share `Arc<Song>` values.
+                let paths = self.library_handle.get_playlist_paths(id);
+                let song_map: HashMap<&Path, &Arc<Song>> = self
+                    .all_songs
+                    .iter()
+                    .map(|song| (song.path.as_path(), song))
+                    .collect();
+
+                paths
                     .into_iter()
-                    .filter(|song| self.song_filters.matches(song))
-                    .map(|song| self.to_song_view(song))
+                    .filter_map(|path| {
+                        let song = if let Some(song) = song_map.get(path.as_path()) {
+                            Arc::clone(song)
+                        } else {
+                            Arc::new(Song::new(path))
+                        };
+
+                        self.song_filters
+                            .matches_normalized(&search, &song)
+                            .then(|| {
+                                let is_current = current_path == Some(song.path.as_path());
+                                self.to_song_view(song, is_current)
+                            })
+                    })
                     .collect()
             }
             Page::RecentlyAdded => self
                 .all_songs
                 .iter()
                 .rev()
-                .filter(|song| self.song_filters.matches(song))
-                .map(|song| self.to_song_view(song.clone()))
+                .filter(|song| self.song_filters.matches_normalized(&search, song))
+                .map(|song| {
+                    let is_current = current_path == Some(song.path.as_path());
+                    self.to_song_view(Arc::clone(song), is_current)
+                })
                 .collect(),
             _ => {
-                let mut songs: Vec<Song> = self
+                // Cloning the filtered vector only bumps pointer refcounts;
+                // the song metadata itself is not duplicated.
+                let mut songs: Vec<Arc<Song>> = self
                     .all_songs
                     .iter()
-                    .filter(|song| self.song_filters.matches(song))
+                    .filter(|song| self.song_filters.matches_normalized(&search, song))
                     .cloned()
                     .collect();
 
@@ -668,17 +670,20 @@ impl AppCore {
 
                 songs
                     .into_iter()
-                    .map(|song| self.to_song_view(song))
+                    .map(|song| {
+                        let is_current = current_path == Some(song.path.as_path());
+                        self.to_song_view(song, is_current)
+                    })
                     .collect()
             }
         }
     }
 
     fn current_queue_list(&self) -> Vec<SongView> {
-        let song_map: HashMap<&Path, &Song> = self
+        let song_map: HashMap<&Path, &Arc<Song>> = self
             .all_songs
             .iter()
-            .map(|s| (s.path.as_path(), s))
+            .map(|song| (song.path.as_path(), song))
             .collect();
 
         let indices = self.queue.display_indices();
@@ -689,50 +694,42 @@ impl AppCore {
                 let path = &self.queue.tracks[index];
                 let song = song_map
                     .get(path.as_path())
-                    .map(|s| (*s).clone())
-                    .unwrap_or_else(|| Song::new(path.clone()));
+                    .map(|song| Arc::clone(song))
+                    .unwrap_or_else(|| Arc::new(Song::new(path.clone())));
 
-                let mut view = self.to_song_view(song);
-                view.is_current = self.queue.current == Some(index);
+                let mut view = self.to_song_view(song, self.queue.current == Some(index));
                 view.queue_index = Some(index);
                 view
             })
             .collect()
     }
 
-    fn to_song_view(&self, song: Song) -> SongView {
+    fn to_song_view(&self, song: Arc<Song>, is_current: bool) -> SongView {
         SongView {
-            is_current: self.current_track_path().as_ref() == Some(&song.path),
-            path: song.path,
-            title: song.title,
-            artist: song.artist,
-            album: song.album,
             duration: if song.duration_secs > 0 {
                 format_duration(Duration::from_secs(song.duration_secs))
             } else {
                 String::new()
             },
+            song,
+            is_current,
             queue_index: None,
         }
     }
 
-    fn current_track_path(&self) -> Option<PathBuf> {
+    fn current_track_path(&self) -> Option<&Path> {
         self.queue
             .current
-            .and_then(|index| self.queue.tracks.get(index).cloned())
+            .and_then(|index| self.queue.tracks.get(index))
+            .map(PathBuf::as_path)
     }
 
     fn current_track_label_for_path(&self) -> String {
         self.current_track_path()
-            .and_then(|path| {
-                self.all_songs
-                    .iter()
-                    .find(|song| song.path == path)
-                    .cloned()
-            })
+            .and_then(|path| self.all_songs.iter().find(|song| song.path == path))
             .map(|song| {
                 if song.artist.is_empty() {
-                    song.title
+                    song.title.clone()
                 } else {
                     format!("{} - {}", song.title, song.artist)
                 }
@@ -831,7 +828,7 @@ impl AppCore {
         match self.library_handle.create_playlist(trimmed) {
             Ok(id) => {
                 for song in self.current_song_list() {
-                    self.library_handle.add_to_playlist(id, song.path);
+                    self.library_handle.add_to_playlist(id, song.path.clone());
                 }
                 self.state.playlists = self.library_handle.get_playlists();
                 self.state.page = Page::Playlist(id);

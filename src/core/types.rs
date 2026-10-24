@@ -1,4 +1,6 @@
+use std::ops::Deref;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::library::song::{RepeatMode, Song};
 use crate::settings::{Settings, SortMethod};
@@ -80,13 +82,20 @@ pub enum PlaybackStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SongView {
-    pub path: PathBuf,
-    pub title: String,
-    pub artist: String,
-    pub album: String,
+    /// Shared with the library; cloning a view does not duplicate metadata.
+    pub song: Arc<Song>,
+    /// Pre-formatted for the list row.
     pub duration: String,
     pub is_current: bool,
     pub queue_index: Option<usize>,
+}
+
+impl Deref for SongView {
+    type Target = Song;
+
+    fn deref(&self) -> &Song {
+        &self.song
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -150,16 +159,22 @@ impl SongFilters {
         self.selected_artist = None;
     }
 
+    #[allow(dead_code)]
     pub fn matches(&self, song: &Song) -> bool {
-        let lowered = self.search.to_lowercase();
-        if !lowered.is_empty() {
+        self.matches_normalized(&self.search.to_lowercase(), song)
+    }
+
+    /// Like [`Self::matches`], but takes a pre-lowercased search string so
+    /// callers filtering many songs only lowercase the query once.
+    pub fn matches_normalized(&self, search_lower: &str, song: &Song) -> bool {
+        if !search_lower.is_empty() {
             let haystacks = [
                 song.title.to_lowercase(),
                 song.artist.to_lowercase(),
                 song.album.to_lowercase(),
             ];
 
-            if !haystacks.iter().any(|value| value.contains(&lowered)) {
+            if !haystacks.iter().any(|value| value.contains(search_lower)) {
                 return false;
             }
         }
