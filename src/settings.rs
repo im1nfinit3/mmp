@@ -5,6 +5,7 @@
 //! are overwritten; everything else in the file passes through).
 
 use std::borrow::Borrow;
+use std::cmp::Reverse;
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
@@ -121,10 +122,10 @@ impl SortMethod {
                 song.borrow().title.to_lowercase()
             }),
             Self::TimeAddedNewestFirst => {
-                songs.sort_by(|a, b| b.borrow().db_id.cmp(&a.borrow().db_id));
+                songs.sort_by_key(|song| Reverse(song.borrow().db_id));
             }
             Self::TimeAddedOldestFirst => {
-                songs.sort_by(|a, b| a.borrow().db_id.cmp(&b.borrow().db_id));
+                songs.sort_by_key(|song| song.borrow().db_id);
             }
         }
     }

@@ -160,12 +160,11 @@ fn subscription(_app: &App) -> Subscription<Message> {
 }
 
 fn update(app: &mut App, message: Message) -> Task<Message> {
-    if let Message::Tick = &message {
-        if let Some((_, expires_at)) = &app.status_bar.notification {
-            if Instant::now() >= *expires_at {
-                app.status_bar.notification = None;
-            }
-        }
+    if let Message::Tick = &message
+        && let Some((_, expires_at)) = &app.status_bar.notification
+        && Instant::now() >= *expires_at
+    {
+        app.status_bar.notification = None;
     }
 
     let effects = match message {

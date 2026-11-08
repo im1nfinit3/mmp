@@ -5,10 +5,10 @@ edition = "2024"
 description = "A native Rust music player built with Iced"
 
 [dependencies]
-iced = { version = "0.14.0", features = ["tokio", "svg"] }
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "svg", "crisp", "thread-pool", "smol", "x11", "wayland"] }
 
 # Rust-native audio playback and metadata
-lofty = "0.24"
+lofty = { version = "0.24", default-features = false }
 rodio = { version = "0.22", default-features = false, features = ["playback", "mp3", "flac", "vorbis", "wav", "mp4", "symphonia-alac"] }
 
 # SQLite for library and playlists
