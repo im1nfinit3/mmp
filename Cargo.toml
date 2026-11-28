@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 description = "A native Rust music player built with Iced"
 
+[package.metadata.bundle]
+name = "mmp"
+identifier = "xyz.1nfinit3.mmp"
+icon = ["assets/mmp.icns"] 
+
 [dependencies]
 iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "svg", "crisp", "thread-pool", "smol", "x11", "wayland"] }
 
