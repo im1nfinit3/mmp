@@ -4,3 +4,6 @@ target
 # ai thingies
 .codex
 .agents
+
+# macos bullshit
+.DS_Store
