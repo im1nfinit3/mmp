@@ -10,7 +10,7 @@ identifier = "xyz.1nfinit3.mmp"
 icon = ["assets/mmp.icns"] 
 
 [dependencies]
-iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "svg", "crisp", "thread-pool", "smol", "x11", "wayland"] }
+iced = { version = "0.14.0", default-features = false, features = ["wgpu", "tiny-skia", "svg", "crisp", "thread-pool", "smol", "x11", "wayland"] }
 
 # Rust-native audio playback and metadata
 lofty = { version = "0.24", default-features = false }
